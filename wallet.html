@@ -96,7 +96,7 @@
         .modal a:hover{text-decoration:underline}
         .modal-close{position:absolute;top:10px;right:14px;background:none;border:none;color:#999;font-size:20px;cursor:pointer}
         .modal-close:hover{color:#fff}
-
+    
         :root.light .hamburger-btn { background: #f0f0eb !important; border-color: #ccc !important; color: #1a1a1a !important; }
         :root.light .menu-modal .modal-link { color: #1a1a1a !important; }
         :root.light .logo { color: var(--green) !important; }
@@ -113,7 +113,7 @@
         :root.light #indexerStatusText { color: #555 !important; }
         :root.light .tx-item { color: #1a1a1a !important; }
         :root.light .tx-label { color: #555 !important; }
-
+    
         /* Light mode — strong text contrast overrides */
         :root.light body { color: #111111 !important; }
         :root.light p, :root.light span, :root.light div, :root.light li,
@@ -238,6 +238,7 @@
                         </div>
                     </div>
                     <div class="progress-bar"><div class="progress-fill" id="progressFill" style="width:0%"></div></div>
+                    <div id="mineInfo" style="font-size:12px;color:#aaa;margin:8px 0;min-height:18px;text-align:center;"></div>
                     <button class="button button-primary" id="mineBtn" onclick="startMining()">Start Mining</button>
                 </div>
             </div>
@@ -524,14 +525,25 @@
                     return showStatus('Invalid recipient format. Use npub or hex pubkey', 'error');
                 }
 
+                await fetchRules();
+                const v2 = isV2Now();
+                const tags = [
+                    ['protocol', CONFIG.protocolTag],
+                    ['p', recipientHex],
+                    ['amount', amount.toFixed(8)]
+                ];
+                if (v2) {
+                    await fetchBalance();   // refresh confirmed balance and this account's next sequence number
+                    if (amount > state.balance) {
+                        return showStatus('Insufficient confirmed balance. Funds still pending cannot be spent until their epoch closes.', 'error');
+                    }
+                    const seq = state.nextSeqPending || 0;
+                    tags.push(['seq', String(seq)], ['d', String(seq)]);
+                }
                 const event = {
                     kind: CONFIG.eventKinds.transfer,
                     created_at: Math.floor(Date.now() / 1000),
-                    tags: [
-                        ['protocol', CONFIG.protocolTag],
-                        ['p', recipientHex],
-                        ['amount', amount.toFixed(8)]
-                    ],
+                    tags,
                     content: `Sending ${amount} NSTC`
                 };
 
@@ -549,12 +561,24 @@
                 }
 
                 console.log('Publishing to relays...');
-                await publishToRelays(signedEvent);
-                console.log('Published to relays');
+                const accepted = await publishToRelays(signedEvent);
+                console.log('Published to relays, accepted by', accepted);
+                if (accepted === 0) {
+                    return showStatus('No relay confirmed the transfer. It may not have been broadcast. Check History before trying again.', 'error', 12000);
+                }
 
                 document.getElementById('recipientNpub').value = '';
                 document.getElementById('sendAmount').value = '';
-                showStatus(`💸 Transfer broadcast! ${amount} NSTC sent`, 'success');
+                if (v2) {
+                    const r = state.rules;
+                    const evEpoch = Math.floor((event.created_at * 1000 - r.genesisMs) / r.epochMs);
+                    const closeMs = r.genesisMs + (evEpoch + 1) * r.epochMs + r.closeGraceMs;
+                    const mins = Math.max(1, Math.ceil((closeMs - Date.now()) / 60000));
+                    showStatus(`💸 Transfer broadcast! ${amount} NSTC will settle when epoch ${evEpoch} closes (about ${mins} min).`, 'success', 12000);
+                    setTimeout(async () => { await fetchBalance(); await fetchHistory(); updateUI(); }, Math.max(5000, closeMs - Date.now() + 8000));
+                } else {
+                    showStatus(`💸 Transfer broadcast! ${amount} NSTC sent`, 'success');
+                }
 
                 // AUTO-REFRESH balance after 3 seconds
                 setTimeout(async () => {
@@ -574,20 +598,195 @@
         }
 
         async function publishToRelays(event) {
+            let accepted = 0;
             const promises = INDEXER_CONFIG.relays.map(relay => new Promise((resolve) => {
-                const ws = new WebSocket(relay);
-                ws.onopen = () => {
-                    ws.send(JSON.stringify(['EVENT', event]));
-                    ws.close();
-                    resolve();
+                let settled = false;
+                let ws;
+                const finish = () => { if (!settled) { settled = true; try { ws.close(); } catch (e) {} resolve(); } };
+                try { ws = new WebSocket(relay); } catch (e) { return resolve(); }
+                ws.onopen = () => ws.send(JSON.stringify(['EVENT', event]));
+                ws.onmessage = (msg) => {
+                    try {
+                        const data = JSON.parse(msg.data);
+                        if (data[0] === 'OK') { if (data[2]) accepted++; finish(); }
+                    } catch (e) {}
                 };
-                ws.onerror = () => resolve();
-                setTimeout(() => {
-                    ws.close();
-                    resolve();
-                }, 5000);
+                ws.onerror = () => finish();
+                setTimeout(finish, 5000);   // never hang
             }));
             await Promise.allSettled(promises);
+            return accepted;
+        }
+
+        // ============================================
+        // RULES V2 SUPPORT (see RULES-V2.md)
+        // The indexer tells us whether v2 is active and from which epoch.
+        // ============================================
+const SHA_K = new Uint32Array([
+  0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2
+]);
+function rotr(x, n) { return (x >>> n) | (x << (32 - n)); }
+
+/** SHA-256 of a UTF-8 string, returned as lowercase hex. Synchronous. */
+function sha256Hex(str) {
+  const bytes = new TextEncoder().encode(str);
+  const l = bytes.length;
+  const padLen = ((l + 9 + 63) >> 6) << 6;
+  const buf = new Uint8Array(padLen);
+  buf.set(bytes);
+  buf[l] = 0x80;
+  const dv = new DataView(buf.buffer);
+  dv.setUint32(padLen - 8, Math.floor((l * 8) / 4294967296));
+  dv.setUint32(padLen - 4, (l * 8) >>> 0);
+
+  let h0 = 0x6a09e667, h1 = 0xbb67ae85, h2 = 0x3c6ef372, h3 = 0xa54ff53a;
+  let h4 = 0x510e527f, h5 = 0x9b05688c, h6 = 0x1f83d9ab, h7 = 0x5be0cd19;
+  const w = new Uint32Array(64);
+
+  for (let off = 0; off < padLen; off += 64) {
+    for (let i = 0; i < 16; i++) w[i] = dv.getUint32(off + i * 4);
+    for (let i = 16; i < 64; i++) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let a = h0, b = h1, c = h2, d = h3, e = h4, f = h5, g = h6, h = h7;
+    for (let i = 0; i < 64; i++) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const t1 = (h + S1 + ch + SHA_K[i] + w[i]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const t2 = (S0 + maj) >>> 0;
+      h = g; g = f; f = e; e = (d + t1) >>> 0;
+      d = c; c = b; b = a; a = (t1 + t2) >>> 0;
+    }
+    h0 = (h0 + a) >>> 0; h1 = (h1 + b) >>> 0; h2 = (h2 + c) >>> 0; h3 = (h3 + d) >>> 0;
+    h4 = (h4 + e) >>> 0; h5 = (h5 + f) >>> 0; h6 = (h6 + g) >>> 0; h7 = (h7 + h) >>> 0;
+  }
+  return [h0, h1, h2, h3, h4, h5, h6, h7].map(x => x.toString(16).padStart(8, '0')).join('');
+}
+
+        const DEFAULT_RULES = { v2ActivationEpoch: null, genesisMs: 1764968400000, epochMs: 600000, closeGraceMs: 120000, difficulty: 4 };
+
+        async function fetchRules(force) {
+            if (!force && state.rules && Date.now() - (state.rulesFetchedAt || 0) < 60000) return state.rules;
+            for (const url of INDEXER_CONFIG.indexers) {
+                try {
+                    const r = await fetch(`${url}/stats`);
+                    const d = await r.json();
+                    if (d && d.rules) { state.rules = d.rules; state.rulesFetchedAt = Date.now(); return state.rules; }
+                } catch (e) { /* try the next indexer */ }
+            }
+            state.rules = state.rules || DEFAULT_RULES;
+            state.rulesFetchedAt = Date.now();
+            return state.rules;
+        }
+        function epochNowFor(r) { return Math.floor((Date.now() - r.genesisMs) / r.epochMs); }
+        function isV2Now() {
+            const r = state.rules;
+            return !!r && r.v2ActivationEpoch !== null && r.v2ActivationEpoch !== undefined && epochNowFor(r) >= r.v2ActivationEpoch;
+        }
+
+        // Rules v2: the LOWEST valid hash in an epoch wins, so keep hashing for the whole epoch,
+        // then sign and submit the single best result just before it ends.
+        async function mineV2(opts = {}) {
+            const customMessage = document.getElementById('miningMessage')?.value.trim() || 'Mining NSTC';
+            const r = state.rules;
+            const target = '0'.repeat(CONFIG.difficulty);
+            const epoch = epochNowFor(r);
+            const epochStart = r.genesisMs + epoch * r.epochMs;
+            const epochEnd = epochStart + r.epochMs;
+            const deadline = opts.deadlineMs !== undefined ? opts.deadlineMs : epochEnd - 6000;
+            const btn = document.getElementById('mineBtn');
+            const info = document.getElementById('mineInfo');
+            const kind = CONFIG.eventKinds.mining;
+
+            if (Date.now() >= deadline) {
+                state.mining = false;
+                btn.textContent = 'Start Mining';
+                showStatus('This epoch is almost over. Start mining again at the beginning of the next one.', 'info', 8000);
+                return;
+            }
+            btn.textContent = 'Stop Mining';
+            showStatus(`Mining epoch ${epoch}. The lowest hash wins, so your browser keeps hashing until the epoch is nearly over, then submits your best result. Keep this tab visible.`, 'info', 15000);
+
+            const prefix = Array.from(crypto.getRandomValues(new Uint8Array(6))).map(b => b.toString(16).padStart(2, '0')).join('');
+            let counter = 0, attempts = 0, best = null, lastUi = 0;
+            const startTime = Date.now();
+
+            while (state.mining && Date.now() < deadline) {
+                const created_at = Math.floor(Date.now() / 1000);
+                if (Math.floor((created_at * 1000 - r.genesisMs) / r.epochMs) !== epoch) break;   // epoch rolled over
+
+                const sliceEnd = performance.now() + 25;
+                do {
+                    for (let i = 0; i < 200; i++) {
+                        const tags = [
+                            ['protocol', CONFIG.protocolTag],
+                            ['difficulty', String(CONFIG.difficulty)],
+                            ['nonce', prefix + (counter++).toString(16)],
+                            ['d', String(epoch)]
+                        ];
+                        const id = sha256Hex(JSON.stringify([0, state.pubkeyHex, created_at, kind, tags, customMessage]));
+                        if (id.startsWith(target) && (!best || id < best.id)) best = { id, created_at, tags };
+                    }
+                    attempts += 200;
+                } while (performance.now() < sliceEnd);
+
+                const nowMs = Date.now();
+                if (nowMs - lastUi > 250) {
+                    lastUi = nowMs;
+                    state.hashesPerSecond = Math.round(attempts / Math.max((nowMs - startTime) / 1000, 0.001));
+                    document.getElementById('hashRate').textContent = state.hashesPerSecond.toLocaleString() + ' H/s';
+                    document.getElementById('attempts').textContent = attempts.toLocaleString();
+                    document.getElementById('progressFill').style.width = Math.min(100, (nowMs - epochStart) / r.epochMs * 100) + '%';
+                    const left = Math.max(0, Math.round((epochEnd - nowMs) / 1000));
+                    info.textContent = `Epoch ${epoch} · ${Math.floor(left / 60)}m ${String(left % 60).padStart(2, '0')}s left · best hash: ${best ? best.id.slice(0, 12) + '…' : 'none yet'}`;
+                }
+                await new Promise(res => setTimeout(res, 0));
+            }
+
+            const stoppedByUser = !state.mining;
+            state.mining = false;
+            btn.textContent = 'Start Mining';
+            const resetUi = () => {
+                document.getElementById('progressFill').style.width = '0%';
+                document.getElementById('hashRate').textContent = '0 H/s';
+                document.getElementById('attempts').textContent = '0';
+                info.textContent = '';
+            };
+
+            if (stoppedByUser) { resetUi(); showStatus('Mining stopped. Nothing was submitted.', 'info'); return; }
+            if (!best) { resetUi(); showStatus(`No valid hash found in epoch ${epoch}. Try again next epoch.`, 'info', 8000); return; }
+
+            try {
+                info.textContent = `Submitting best hash ${best.id.slice(0, 12)}…`;
+                const event = { kind, created_at: best.created_at, tags: best.tags, content: customMessage, pubkey: state.pubkeyHex };
+                const signed = await window.nostr.signEvent(event);
+                if (!signed || signed.id !== best.id) {
+                    throw new Error('Your signer changed the event, which breaks the proof-of-work. Try a different signer.');
+                }
+                const accepted = await publishToRelays(signed);
+                const closeMs = epochEnd + r.closeGraceMs;
+                const mins = Math.max(1, Math.ceil((closeMs - Date.now()) / 60000));
+                if (accepted === 0) {
+                    showStatus('No relay confirmed receipt of your block. It may not have been broadcast. Try again next epoch.', 'error', 15000);
+                } else {
+                    showStatus(`Best hash for epoch ${epoch} submitted (${accepted} relay${accepted === 1 ? '' : 's'} accepted). It confirms when the epoch closes, in about ${mins} min, if nobody found a lower hash.`, 'info', 30000);
+                }
+                setTimeout(async () => { await fetchBalance(); await fetchHistory(); updateUI(); }, Math.max(5000, closeMs - Date.now() + 8000));
+            } catch (e) {
+                showStatus('Mining event failed: ' + e.message, 'error', 12000);
+            }
+            setTimeout(resetUi, 3000);
         }
 
         async function startMining() {
@@ -604,6 +803,9 @@
 
             state.mining = true;
             document.getElementById('mineBtn').textContent = 'Mining...';
+            await fetchRules();
+            if (!state.mining) return;              // user pressed Stop while we checked the rules
+            if (isV2Now()) return mineV2();
             showStatus('Mining started... Looking for valid proof-of-work', 'info');
 
             // Get custom message or use default
@@ -763,7 +965,7 @@
                         const response = await fetch(`${indexerUrl}/balance/${state.pubkeyHex}`, { timeout: 5000 });
                         const data = await response.json();
                         state.indexerStatus[indexerUrl] = 'online';
-                        return { indexerUrl, balance: data.balance || 0, error: null };
+                        return { indexerUrl, balance: data.balance || 0, pending: data.pending || 0, nextSeqPending: data.nextSeqPending || 0, error: null };
                     } catch (error) {
                         state.indexerStatus[indexerUrl] = 'offline';
                         return { indexerUrl, balance: 0, error: error.message };
@@ -792,6 +994,14 @@
                 // Use the most common balance (or first valid one)
                 state.balance = balances[0];
                 document.getElementById('balanceAmount').textContent = state.balance.toFixed(8);
+                state.pending = validResults[0].pending || 0;
+                state.nextSeqPending = Math.max(...validResults.map(r => r.nextSeqPending || 0));
+                const sub = document.getElementById('balanceSubtext');
+                if (sub) {
+                    sub.textContent = state.pending
+                        ? `Pending ${state.pending > 0 ? '+' : ''}${state.pending.toFixed(8)} (confirms when its epoch closes)`
+                        : 'Connected to Nostr';
+                }
 
                 updateIndexerStatusDisplay();
             } catch (error) {
@@ -1175,7 +1385,7 @@
             for (let i = 0; i < hrp.length; i++) ret.push(hrp.charCodeAt(i) & 31);
             return ret;
         }
-
+    
         // ── Theme toggle (persists across all pages via localStorage) ─────────
         function applyTheme(light) {
             document.documentElement.classList.toggle('light', light);

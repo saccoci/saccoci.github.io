@@ -119,7 +119,7 @@
         a.text-link:hover { text-decoration:underline; }
 
         @media(max-width:600px) { .pct-bar-wrap { display:none; } .stat-grid { grid-template-columns:repeat(2,1fr); } }
-
+    
         :root.light .hamburger-btn { background: #f0f0eb !important; border-color: #ccc !important; color: #1a1a1a !important; }
         :root.light .menu-modal .modal-link { color: #1a1a1a !important; }
         :root.light .section-title { color: var(--orange) !important; }
@@ -131,7 +131,7 @@
         :root.light .logo h1 { color: var(--green) !important; }
         :root.light .tagline { color: #555 !important; }
         :root.light footer { color: #555 !important; }
-
+    
         /* Light mode — strong text contrast overrides */
         :root.light body { color: #111111 !important; }
         :root.light p, :root.light span, :root.light div, :root.light li,
@@ -273,7 +273,7 @@
                 const rTag = ev.tags?.find(t=>t[0]==='p');
                 const aTag = ev.tags?.find(t=>t[0]==='amount');
                 if (!rTag||!aTag) continue;
-                const amt = parseInt(aTag[1],10);
+                const amt = parseFloat(aTag[1]);
                 if (isNaN(amt)||amt<=0) continue;
                 if ((bal[ev.pubkey]||0) < amt) continue;
                 bal[ev.pubkey] -= amt;
@@ -303,7 +303,7 @@
                 const aTag = ev.tags?.find(t=>t[0]==='amount');
                 if (!rTag||!aTag) continue;
                 const recipient = rTag[1];
-                const amt = parseInt(aTag[1],10);
+                const amt = parseFloat(aTag[1]);
                 if (isNaN(amt)||amt<=0) continue;
                 if ((bal[ev.pubkey]||0) < amt) continue;
                 bal[ev.pubkey] -= amt;
@@ -313,6 +313,19 @@
                     seen.add(recipient);
                     points.push({ ts: ev.created_at*1000, count: seen.size, id: ev.id, pubkey: recipient, via: 'transfer' });
                 }
+            }
+        }
+        return points;
+    }
+
+    // ── Ledger path: the indexer applies the real rules; we just display ──────
+    function holdersFromLedger(entries) {
+        const seen = new Set(), points = [];
+        for (const e of entries) {
+            if (e.type === 'mined') {
+                if (!seen.has(e.pubkey)) { seen.add(e.pubkey); points.push({ ts: e.ts*1000, count: seen.size, id: e.id, pubkey: e.pubkey, via: 'mine' }); }
+            } else if (e.type === 'transfer') {
+                if (!seen.has(e.recipient)) { seen.add(e.recipient); points.push({ ts: e.ts*1000, count: seen.size, id: e.id, pubkey: e.recipient, via: 'transfer' }); }
             }
         }
         return points;
@@ -430,15 +443,14 @@
 
     async function loadData() {
         startAnim(!isFirstLoad);
-        let events=null, stats=null, label='';
+        let events=null, ledger=null, label='';
 
         for (const url of INDEXERS) {
             try {
-                const [s,e] = await Promise.all([
-                    fetch(`${url}/stats`).then(r=>r.json()),
-                    fetch(`${url}/events`).then(r=>r.json())
-                ]);
-                stats=s; events=e.events||[];
+                let l = null;
+                try { l = await fetch(`${url}/ledger`).then(r=>r.json()); if (!l || !Array.isArray(l.entries)) l = null; } catch { l = null; }
+                if (l) { ledger = l; }
+                else { events = (await fetch(`${url}/events`).then(r=>r.json())).events || []; }   // older indexer without /ledger
                 const sh=url.replace(/https?:\/\//,'').split('/')[0];
                 label=`<span style="color:#32CD32">✓ ${sh}</span>`;
                 break;
@@ -449,33 +461,47 @@
         }
         stopAnim(label||'<span style="color:#ff6b6b">All indexers offline</span>');
         isFirstLoad=false;
-        if(!events){
+        if(!events && !ledger){
             ['chartArea','richlistArea'].forEach(id=>document.getElementById(id).innerHTML='<div class="error-msg">Could not reach any indexer.</div>');
             return;
         }
 
-        const miningEvs   = events.filter(e=>e.kind===KIND_MINING);
-        const transferEvs  = events.filter(e=>e.kind===KIND_TRANSFER);
-        const balances     = computeBalances(events);
-        const totalSupply  = Object.values(balances).reduce((a,b)=>a+b,0);
-        const uniqueHolders= Object.values(balances).filter(b=>b>0).length;
-        const currentEpoch = Math.floor((Date.now()-EPOCH_ORIGIN_MS)/600000);
-        const blockRate    = currentEpoch>0 ? (miningEvs.length/currentEpoch*100).toFixed(1) : '—';
-        const largestTx    = transferEvs.reduce((mx,ev)=>{
-            const a=parseInt(ev.tags?.find(t=>t[0]==='amount')?.[1]||'0',10);
-            return a>mx?a:mx;
-        },0);
+        let balances, totalSupply, miningCount, transferCount, largestTx, holderPoints;
+        if (ledger) {
+            balances      = ledger.balances || {};
+            totalSupply   = ledger.totalSupply || 0;
+            const mined   = ledger.entries.filter(e=>e.type==='mined');
+            const xfers   = ledger.entries.filter(e=>e.type==='transfer');
+            miningCount   = mined.length;
+            transferCount = xfers.length;
+            largestTx     = xfers.reduce((mx,e)=>e.amount>mx?e.amount:mx, 0);
+            holderPoints  = holdersFromLedger(ledger.entries);
+        } else {
+            const miningEvs  = events.filter(e=>e.kind===KIND_MINING);
+            const transferEvs = events.filter(e=>e.kind===KIND_TRANSFER);
+            balances      = computeBalances(events);
+            totalSupply   = Object.values(balances).reduce((a,b)=>a+b,0);
+            miningCount   = miningEvs.length;
+            transferCount = transferEvs.length;
+            largestTx     = transferEvs.reduce((mx,ev)=>{
+                const a=parseFloat(ev.tags?.find(t=>t[0]==='amount')?.[1]||'0');
+                return a>mx?a:mx;
+            },0);
+            holderPoints  = computeHoldersOverTime(events);
+        }
+        const uniqueHolders = Object.values(balances).filter(b=>b>0).length;
+        const currentEpoch  = Math.floor((Date.now()-EPOCH_ORIGIN_MS)/600000);
+        const blockRate     = currentEpoch>0 ? (miningCount/currentEpoch*100).toFixed(1) : '—';
 
         document.getElementById('statSupply').textContent    = totalSupply.toLocaleString();
         document.getElementById('statPctMined').textContent  = ((totalSupply/MAX_SUPPLY)*100).toFixed(4)+'% mined';
         document.getElementById('statHolders').textContent   = uniqueHolders.toLocaleString();
-        document.getElementById('statBlocks').textContent    = miningEvs.length.toLocaleString();
-        document.getElementById('statTransfers').textContent = transferEvs.length.toLocaleString();
+        document.getElementById('statBlocks').textContent    = miningCount.toLocaleString();
+        document.getElementById('statTransfers').textContent = transferCount.toLocaleString();
         document.getElementById('statEpoch').textContent     = currentEpoch.toLocaleString();
         document.getElementById('statBlockRate').textContent = blockRate+'%';
         document.getElementById('statLargestTx').textContent = largestTx>0?largestTx.toLocaleString():'—';
 
-        const holderPoints = computeHoldersOverTime(events);
         renderChart(holderPoints, document.getElementById('chartArea'));
 
         // Render richlist immediately — don't let an unresponsive Nostr extension block this

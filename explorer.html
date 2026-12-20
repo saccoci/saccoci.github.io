@@ -70,7 +70,7 @@
         .button { width: 100%; padding: 13px; border-radius: 8px; font-size: 14px; font-weight: 600; border: 1px solid transparent; text-transform: uppercase; letter-spacing: 0.5px; cursor: pointer; transition: all 0.2s; }
         .button-secondary { background: var(--card); color: var(--orange); border: 1px solid var(--orange); }
         .button-secondary:hover { background: #f28500; color: #1a1a1a; }
-
+    
         :root.light .hamburger-btn { background: #f0f0eb !important; border-color: #ccc !important; color: #1a1a1a !important; }
         :root.light .menu-modal .modal-link { color: #1a1a1a !important; }
         :root.light .stat-label { color: #666 !important; }
@@ -85,7 +85,7 @@
         :root.light .status-badge { color: #333 !important; }
         :root.light footer { color: #555 !important; }
         :root.light #indexerStatusText { color: #555 !important; }
-
+    
         /* Light mode — strong text contrast overrides */
         :root.light body { color: #111111 !important; }
         :root.light p, :root.light span, :root.light div, :root.light li,
@@ -289,20 +289,18 @@
         const EPOCH_SECONDS = 600; // 10 minutes per epoch
         let epochCountdownInterval = null;
 
-        function startEpochCountdown(lastBlockTimestamp) {
+        // Epochs are fixed 10-minute slots counted from genesis, so the countdown does not depend on when any block was mined.
+        const GENESIS_MS = 1764968400000;   // Fri Dec 05 2025 21:00:00 UTC (same constant as nostrcoin-validator.js)
+
+        function startEpochCountdown() {
             if (epochCountdownInterval) clearInterval(epochCountdownInterval);
 
             function updateCountdown() {
-                const now = Math.floor(Date.now() / 1000);
-                const elapsed = now - lastBlockTimestamp;
-                const secondsLeft = EPOCH_SECONDS - (elapsed % EPOCH_SECONDS);
-
-                if (secondsLeft >= EPOCH_SECONDS) {
-                    secondsLeft = 0;
-                }
+                const intoEpoch = ((Date.now() - GENESIS_MS) / 1000) % EPOCH_SECONDS;
+                const secondsLeft = Math.max(0, Math.ceil(EPOCH_SECONDS - intoEpoch));
                 const m = Math.floor(secondsLeft / 60);
-                const s = secondsLeft % 60;
-                document.getElementById('epochCountdown').textContent = `${m}m ${s.toString().padStart(2,'0')}s`;
+                const sec = secondsLeft % 60;
+                document.getElementById('epochCountdown').textContent = `${m}m ${sec.toString().padStart(2,'0')}s`;
             }
 
             updateCountdown();
@@ -346,11 +344,7 @@
                         document.getElementById('currentEpoch').textContent = stats.currentEpoch.toLocaleString();
                         allEvents = evs.events || [];
                         updateDisplay();
-                        const blocks = allEvents.filter(e => e.kind === 30333);
-                        if (blocks.length > 0) {
-                            const lastBlock = blocks[blocks.length - 1];
-                            startEpochCountdown(lastBlock.created_at);
-                        }
+                        startEpochCountdown();
                         dataFetched = true;
                         explorerFirstLoad = false;
                     }
@@ -679,7 +673,7 @@
         }
 
         document.addEventListener('DOMContentLoaded', () => { refreshData(); setInterval(refreshData, 30000); });
-
+    
         // ── Theme toggle (persists across all pages via localStorage) ─────────
         function applyTheme(light) {
             document.documentElement.classList.toggle('light', light);
